@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Url from "../models/Url.js";
 import { acquireKey } from "./tokenBuffer.service.js";
 import { deleteCachedUrl } from "./cache.service.js";
@@ -33,9 +34,30 @@ export const getUrlByShortCode = async (shortCode) => {
 };
 
 export const getUserUrls = async (userId) => {
-  const urls = await Url.find({
-    user: userId,
-  }).sort({ createdAt: -1 });
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+
+  const urls = await Url.aggregate([
+    { $match: { user: userObjectId } },
+    {
+      $lookup: {
+        from: "analytics",
+        localField: "_id",
+        foreignField: "urlId",
+        as: "clicks",
+      },
+    },
+    {
+      $addFields: {
+        clickCount: { $size: "$clicks" },
+      },
+    },
+    {
+      $project: {
+        clicks: 0,
+      },
+    },
+    { $sort: { createdAt: -1 } },
+  ]);
 
   return urls;
 };

@@ -1,5 +1,20 @@
-import { getAnalyticsByUrlId } from "../services/analytics.service.js";
+import {
+  getAnalyticsByUrlId,
+  getOverviewAnalytics as getOverviewAnalyticsService,
+} from "../services/analytics.service.js";
 import { getUrlById } from "../services/url.service.js";
+
+export const getOverviewAnalytics = async (req, res, next) => {
+  try {
+    const overview = await getOverviewAnalyticsService(req.user.userId);
+    res.status(200).json({
+      success: true,
+      data: overview,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 export const getAnalytics = async (req, res, next) => {
   try {
@@ -30,8 +45,8 @@ export const getAnalytics = async (req, res, next) => {
           originalUrl: url.originalUrl,
           clickCount: analytics.totalClicks,
           createdAt: url.createdAt,
+          expiresAt: url.expiresAt,
         },
-
         analytics,
       },
     });

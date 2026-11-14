@@ -13,7 +13,8 @@
     "test:kgs": "node tests/test-kgs.js",
     "test:bloom": "node tests/test-bloom.js",
     "test:tombstone": "node tests/test-tombstone.js",
-    "test:all": "node tests/test-kgs.js && node tests/test-bloom.js && node tests/test-tombstone.js"
+    "test:analytics": "node tests/test-analytics-upgrade.js",
+    "test:all": "node tests/test-kgs.js && node tests/test-bloom.js && node tests/test-tombstone.js && node tests/test-analytics-upgrade.js"
   },
   "keywords": [],
   "author": "Saumyaketu Chand Gupta",
