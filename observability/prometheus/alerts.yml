@@ -1,0 +1,170 @@
+groups:
+  - name: url-shortener-slo-and-reliability
+    rules:
+      - alert: HighRedirectP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(http_request_duration_seconds_bucket{route="/:shortCode"}[5m])) by (le)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "Redirect p95 latency exceeds 50ms"
+          description: "p95 latency for /:shortCode has been above 50ms (current: {{ $value | humanizeDuration }}) for 5m."
+          runbook: "docs/runbooks/high-latency.md"
+
+      - alert: CriticalApiP99Latency
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 0.25
+        for: 5m
+        labels:
+          severity: critical
+          service: url-shortener-api
+        annotations:
+          summary: "Overall API p99 latency exceeds 250ms"
+          description: "Overall p99 request latency has exceeded 250ms (current: {{ $value | humanizeDuration }}) for 5m."
+          runbook: "docs/runbooks/high-latency.md"
+
+      - alert: HighApi5xxErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          ) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+          service: url-shortener-api
+        annotations:
+          summary: "HTTP 5xx error rate exceeds 1%"
+          description: "5xx error rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+          runbook: "docs/runbooks/high-error-rate.md"
+
+      - alert: ElevatedClientErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status_code=~"4..",route!="/:shortCode",route!="unmatched"}[10m]))
+            /
+            clamp_min(sum(rate(http_requests_total{route!="/:shortCode",route!="unmatched"}[10m])), 0.001)
+          ) > 0.15
+        for: 10m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "API 4xx error rate exceeds 15%"
+          description: "Non-redirect API 4xx rate is {{ $value | humanizePercentage }} over the last 10 minutes."
+          runbook: "docs/runbooks/high-error-rate.md"
+
+      - alert: LowRedisCacheHitRatio
+        expr: |
+          (
+            sum(rate(redis_cache_operations_total{operation="get",result="hit"}[10m]))
+            /
+            clamp_min(sum(rate(redis_cache_operations_total{operation="get",result=~"hit|miss"}[10m])), 0.001)
+          ) < 0.80
+          and
+          sum(rate(redis_cache_operations_total{operation="get",result=~"hit|miss"}[10m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "Redis URL cache hit ratio dropped below 80%"
+          description: "Redis cache hit ratio is {{ $value | humanizePercentage }} over 10m (threshold: 80%)."
+          runbook: "docs/runbooks/low-cache-hit-ratio.md"
+
+      - alert: TokenBufferLow
+        expr: token_buffer_depth < 25
+        for: 2m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "In-memory TokenBuffer depth below 25 keys"
+          description: "Local TokenBuffer has only {{ $value }} buffered short codes remaining (watermark: 50)."
+          runbook: "docs/runbooks/key-pool-and-buffer-depletion.md"
+
+      - alert: TokenBufferEmergencyFallbackTriggered
+        expr: increase(token_buffer_emergency_fallbacks_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          service: url-shortener-api
+        annotations:
+          summary: "TokenBuffer emergency MongoDB fallback triggered"
+          description: "API server exhausted local RAM buffer and Redis pool, falling back to direct MongoDB range allocation."
+          runbook: "docs/runbooks/key-pool-and-buffer-depletion.md"
+
+      - alert: KgsKeyPoolLow
+        expr: max(kgs_key_pool_depth) < 1000
+        for: 5m
+        labels:
+          severity: warning
+          service: url-shortener-kgs-worker
+        annotations:
+          summary: "Redis KGS key pool depth below 1000"
+          description: "Centralized key_pool:available has {{ $value }} keys remaining (normal watermark: 2000)."
+          runbook: "docs/runbooks/key-pool-and-buffer-depletion.md"
+
+      - alert: KgsKeyPoolCritical
+        expr: max(kgs_key_pool_depth) < 200
+        for: 2m
+        labels:
+          severity: critical
+          service: url-shortener-kgs-worker
+        annotations:
+          summary: "Redis KGS key pool critically low (< 200 keys)"
+          description: "Centralized key_pool:available has {{ $value }} keys remaining; emergency fallback is imminent."
+          runbook: "docs/runbooks/key-pool-and-buffer-depletion.md"
+
+      - alert: BloomFilterFailOpenActive
+        expr: sum(rate(bloom_filter_checks_total{result=~"fail_open|error"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "Bloom filter operating in fail-open mode"
+          description: "Bloom filter is failing open to MongoDB due to Redis connectivity or command errors."
+          runbook: "docs/runbooks/redis-outage-fail-open.md"
+
+      - alert: RedisDisconnected
+        expr: min(dependency_up{dependency="redis"}) == 0
+        for: 2m
+        labels:
+          severity: warning
+          service: url-shortener-api
+        annotations:
+          summary: "Redis dependency disconnected"
+          description: "One or more services report Redis connectivity down; cache, Bloom filter, and rate limiter are degraded."
+          runbook: "docs/runbooks/redis-outage-fail-open.md"
+
+      - alert: MongoDbDisconnected
+        expr: min(dependency_up{dependency="mongodb"}) == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: url-shortener-api
+        annotations:
+          summary: "MongoDB dependency disconnected"
+          description: "MongoDB readiness check reports down; URL writes, cold reads, and range allocation are failing."
+          runbook: "docs/runbooks/mongodb-connectivity-failure.md"
+
+      - alert: KgsWorkerTargetDown
+        expr: up{job="url-shortener-kgs-worker"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: url-shortener-kgs-worker
+        annotations:
+          summary: "KGS Worker metrics target unreachable"
+          description: "Prometheus cannot scrape the KGS Worker; centralized key pool replenishment may be stalled."
+          runbook: "docs/runbooks/key-pool-and-buffer-depletion.md"
