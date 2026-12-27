@@ -8,6 +8,7 @@ import {
   tokenBufferRefillsTotal,
   tokenBufferEmergencyFallbacksTotal,
 } from "../observability/metrics.js";
+import { withSpan } from "../observability/tracer.js";
 import logger from "../observability/logger.js";
 
 const LOCAL_MIN_WATERMARK = 50;
@@ -90,22 +91,31 @@ export const initTokenBuffer = async () => {
 };
 
 export const acquireKey = async () => {
-  if (buffer.length > 0) {
-    const key = buffer.shift();
-    if (buffer.length <= LOCAL_MIN_WATERMARK) triggerAsyncRefill();
-    return key;
-  }
+  return withSpan("token_buffer.acquire_key", async (span) => {
+    span.setAttribute("buffer.depth_before", buffer.length);
 
-  if (!refillPromise) triggerAsyncRefill();
-  await refillPromise;
+    if (buffer.length > 0) {
+      const key = buffer.shift();
+      if (buffer.length <= LOCAL_MIN_WATERMARK) triggerAsyncRefill();
+      span.setAttribute("buffer.source", "ram");
+      return key;
+    }
 
-  if (buffer.length > 0) return buffer.shift();
+    if (!refillPromise) triggerAsyncRefill();
+    await refillPromise;
 
-  logger.warn(
-    { event: "token_buffer_emergency_fallback" },
-    "Redis pool empty or offline; engaging emergency range fallback",
-  );
-  return await emergencyFallbackKey();
+    if (buffer.length > 0) {
+      span.setAttribute("buffer.source", "redis_refill");
+      return buffer.shift();
+    }
+
+    logger.warn(
+      { event: "token_buffer_emergency_fallback" },
+      "Redis pool empty or offline; engaging emergency range fallback",
+    );
+    span.setAttribute("buffer.source", "emergency_fallback");
+    return await emergencyFallbackKey();
+  });
 };
 
 export const getTokenBufferStats = () => ({

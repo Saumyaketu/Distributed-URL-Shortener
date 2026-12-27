@@ -15,6 +15,8 @@ import {
   metricsRegistry,
   registerMetricCollectors,
 } from "../observability/metrics.js";
+import { withSpan } from "../observability/tracer.js";
+import { shutdownTracing } from "../observability/tracing.js";
 import logger, { setServiceName } from "../observability/logger.js";
 
 const WORKER_SERVICE_NAME = process.env.SERVICE_NAME || "url-shortener-kgs-worker";
@@ -103,37 +105,39 @@ const runKgsCycle = async () => {
   if (!isRunning) return;
 
   try {
-    if (isRedisConnected()) {
-      const currentCount = await getKeyPoolLength();
-      if (currentCount < TARGET_WATERMARK) {
-        logger.info(
-          {
-            event: "kgs_worker_replenishing",
-            currentPoolSize: currentCount,
-            lowWatermark: TARGET_WATERMARK,
-            batchSize: BATCH_SIZE,
-          },
-          `Pool size (${currentCount}) < Watermark (${TARGET_WATERMARK}); generating ${BATCH_SIZE} keys`,
-        );
-        const result = await replenishKeyPool({
-          lowWatermark: TARGET_WATERMARK,
-          batchSize: BATCH_SIZE,
-        });
-
-        if (result.replenished) {
+    await withSpan("kgs.worker.cycle", async () => {
+      if (isRedisConnected()) {
+        const currentCount = await getKeyPoolLength();
+        if (currentCount < TARGET_WATERMARK) {
           logger.info(
             {
-              event: "kgs_worker_replenished",
-              generatedCount: result.generatedCount,
-              currentPoolSize: result.currentPoolSize,
+              event: "kgs_worker_replenishing",
+              currentPoolSize: currentCount,
+              lowWatermark: TARGET_WATERMARK,
+              batchSize: BATCH_SIZE,
             },
-            `Generated ${result.generatedCount} keys; total pool size: ${result.currentPoolSize}`,
+            `Pool size (${currentCount}) < Watermark (${TARGET_WATERMARK}); generating ${BATCH_SIZE} keys`,
           );
+          const result = await replenishKeyPool({
+            lowWatermark: TARGET_WATERMARK,
+            batchSize: BATCH_SIZE,
+          });
+
+          if (result.replenished) {
+            logger.info(
+              {
+                event: "kgs_worker_replenished",
+                generatedCount: result.generatedCount,
+                currentPoolSize: result.currentPoolSize,
+              },
+              `Generated ${result.generatedCount} keys; total pool size: ${result.currentPoolSize}`,
+            );
+          }
         }
+      } else {
+        logger.warn({ event: "kgs_worker_redis_disconnected" }, "Redis disconnected; waiting for reconnection");
       }
-    } else {
-      logger.warn({ event: "kgs_worker_redis_disconnected" }, "Redis disconnected; waiting for reconnection");
-    }
+    });
   } catch (error) {
     logger.error({ event: "kgs_worker_cycle_error", err: error }, "KGS worker cycle error");
   } finally {
@@ -167,11 +171,13 @@ const startWorker = async () => {
   }
 };
 
-const shutdown = () => {
+const shutdown = async () => {
   logger.info({ event: "kgs_worker_shutdown" }, "Shutting down KGS Worker gracefully");
   isRunning = false;
   if (checkTimer) clearTimeout(checkTimer);
   if (metricsServer) metricsServer.close();
+  await shutdownTracing().catch(() => {});
+  await mongoose.disconnect().catch(() => {});
   process.exit(0);
 };
 

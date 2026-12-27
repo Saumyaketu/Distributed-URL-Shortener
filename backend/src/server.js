@@ -9,9 +9,11 @@ import { initTokenBuffer, getTokenBufferStats } from "./services/tokenBuffer.ser
 import { getKeyPoolLength } from "./services/kgs.service.js";
 import { hydrateBloomFilter } from "./services/bloom.service.js";
 import { registerMetricCollectors } from "./observability/metrics.js";
+import { shutdownTracing } from "./observability/tracing.js";
 import logger from "./observability/logger.js";
 
 const PORT = process.env.PORT || 5000;
+let server = null;
 
 registerMetricCollectors({
   getBufferDepth: () => getTokenBufferStats().bufferedCount,
@@ -27,7 +29,7 @@ const startServer = async () => {
     await initTokenBuffer();
     await hydrateBloomFilter();
 
-    app.listen(PORT, () => {
+    server = app.listen(PORT, () => {
       logger.info({ event: "server_started", port: PORT }, `Server running on port ${PORT}`);
     });
   } catch (error) {
@@ -35,5 +37,18 @@ const startServer = async () => {
     process.exit(1);
   }
 };
+
+const shutdown = async (signal) => {
+  logger.info({ event: "server_shutdown", signal }, `Shutting down server on ${signal}`);
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await shutdownTracing().catch(() => {});
+  await mongoose.disconnect().catch(() => {});
+  process.exit(0);
+};
+
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 startServer();

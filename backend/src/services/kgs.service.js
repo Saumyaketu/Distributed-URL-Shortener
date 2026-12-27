@@ -5,6 +5,7 @@ import {
   kgsReplenishRunsTotal,
   kgsKeysGeneratedTotal,
 } from "../observability/metrics.js";
+import { withSpan } from "../observability/tracer.js";
 import logger from "../observability/logger.js";
 
 const KEY_POOL_KEY = "key_pool:available";
@@ -62,22 +63,26 @@ const ensureCounterInitialized = async () => {
 
 
 export const allocateRangeBlock = async (blockSize = DEFAULT_BATCH_SIZE) => {
-  await ensureCounterInitialized();
+  return withSpan("kgs.allocate_range_block", { "kgs.block_size": blockSize }, async (span) => {
+    await ensureCounterInitialized();
 
-  try {
-    const doc = await Counter.findOneAndUpdate(
-      { key: RANGE_COUNTER_KEY },
-      { $inc: { value: blockSize } },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-    );
+    try {
+      const doc = await Counter.findOneAndUpdate(
+        { key: RANGE_COUNTER_KEY },
+        { $inc: { value: blockSize } },
+        { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
+      );
 
-    const endId = typeof doc.value === "number" ? doc.value : parseInt(doc.value, 10);
-    const startId = endId - blockSize + 1;
-    return { startId, endId };
-  } catch (error) {
-    logger.error({ event: "kgs_range_allocation_failed", blockSize, err: error }, "MongoDB range allocation failed");
-    throw new Error("Failed to allocate ID range block");
-  }
+      const endId = typeof doc.value === "number" ? doc.value : parseInt(doc.value, 10);
+      const startId = endId - blockSize + 1;
+      span.setAttribute("kgs.start_id", startId);
+      span.setAttribute("kgs.end_id", endId);
+      return { startId, endId };
+    } catch (error) {
+      logger.error({ event: "kgs_range_allocation_failed", blockSize, err: error }, "MongoDB range allocation failed");
+      throw new Error("Failed to allocate ID range block");
+    }
+  });
 };
 
 
@@ -94,54 +99,66 @@ export const replenishKeyPool = async ({
   lowWatermark = DEFAULT_LOW_WATERMARK,
   batchSize = DEFAULT_BATCH_SIZE,
 } = {}) => {
-  if (!isRedisConnected()) {
-    kgsReplenishRunsTotal.inc({ status: "redis_offline" });
-    logger.warn({ event: "kgs_replenish_skipped_redis_offline" }, "Cannot replenish Redis key pool: Redis not connected");
-    return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
-  }
+  return withSpan(
+    "kgs.replenish_key_pool",
+    { "kgs.low_watermark": lowWatermark, "kgs.batch_size": batchSize },
+    async (span) => {
+      if (!isRedisConnected()) {
+        kgsReplenishRunsTotal.inc({ status: "redis_offline" });
+        span.setAttribute("kgs.status", "redis_offline");
+        logger.warn({ event: "kgs_replenish_skipped_redis_offline" }, "Cannot replenish Redis key pool: Redis not connected");
+        return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
+      }
 
-  try {
-    const client = getRedisClient();
-    const currentPoolSize = await client.lLen(KEY_POOL_KEY);
+      try {
+        const client = getRedisClient();
+        const currentPoolSize = await client.lLen(KEY_POOL_KEY);
+        span.setAttribute("kgs.pool_size_before", currentPoolSize);
 
-    if (currentPoolSize >= lowWatermark) {
-      kgsReplenishRunsTotal.inc({ status: "skipped" });
-      return { replenished: false, generatedCount: 0, currentPoolSize };
-    }
+        if (currentPoolSize >= lowWatermark) {
+          kgsReplenishRunsTotal.inc({ status: "skipped" });
+          span.setAttribute("kgs.status", "skipped");
+          return { replenished: false, generatedCount: 0, currentPoolSize };
+        }
 
-    logger.info(
-      { event: "kgs_pool_replenishing", currentPoolSize, lowWatermark, batchSize },
-      `Key pool below watermark (${currentPoolSize} < ${lowWatermark}); replenishing ${batchSize} keys`,
-    );
+        logger.info(
+          { event: "kgs_pool_replenishing", currentPoolSize, lowWatermark, batchSize },
+          `Key pool below watermark (${currentPoolSize} < ${lowWatermark}); replenishing ${batchSize} keys`,
+        );
 
-    const { startId, endId } = await allocateRangeBlock(batchSize);
-    const keys = generateKeysForRange(startId, endId);
+        const { startId, endId } = await allocateRangeBlock(batchSize);
+        const keys = generateKeysForRange(startId, endId);
 
-    // Push keys in chunks to avoid blowing Redis argument buffer limits
-    const CHUNK_SIZE = 1000;
-    for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
-      const chunk = keys.slice(i, i + CHUNK_SIZE);
-      await client.rPush(KEY_POOL_KEY, chunk);
-    }
+        // Push keys in chunks to avoid blowing Redis argument buffer limits
+        const CHUNK_SIZE = 1000;
+        for (let i = 0; i < keys.length; i += CHUNK_SIZE) {
+          const chunk = keys.slice(i, i + CHUNK_SIZE);
+          await client.rPush(KEY_POOL_KEY, chunk);
+        }
 
-    const newPoolSize = await client.lLen(KEY_POOL_KEY);
-    kgsReplenishRunsTotal.inc({ status: "replenished" });
-    kgsKeysGeneratedTotal.inc(keys.length);
-    logger.info(
-      { event: "kgs_pool_replenished", generatedCount: keys.length, newPoolSize },
-      `Key pool replenished. New pool size: ${newPoolSize}`,
-    );
+        const newPoolSize = await client.lLen(KEY_POOL_KEY);
+        kgsReplenishRunsTotal.inc({ status: "replenished" });
+        kgsKeysGeneratedTotal.inc(keys.length);
+        span.setAttribute("kgs.status", "replenished");
+        span.setAttribute("kgs.pool_size_after", newPoolSize);
+        logger.info(
+          { event: "kgs_pool_replenished", generatedCount: keys.length, newPoolSize },
+          `Key pool replenished. New pool size: ${newPoolSize}`,
+        );
 
-    return {
-      replenished: true,
-      generatedCount: keys.length,
-      currentPoolSize: newPoolSize,
-    };
-  } catch (error) {
-    kgsReplenishRunsTotal.inc({ status: "error" });
-    logger.error({ event: "kgs_replenish_failed", err: error }, "Error replenishing key pool");
-    return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
-  }
+        return {
+          replenished: true,
+          generatedCount: keys.length,
+          currentPoolSize: newPoolSize,
+        };
+      } catch (error) {
+        kgsReplenishRunsTotal.inc({ status: "error" });
+        span.setAttribute("kgs.status", "error");
+        logger.error({ event: "kgs_replenish_failed", err: error }, "Error replenishing key pool");
+        return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
+      }
+    },
+  );
 };
 
 

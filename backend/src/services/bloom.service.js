@@ -1,6 +1,7 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
 import Url from "../models/Url.js";
 import { bloomFilterChecksTotal } from "../observability/metrics.js";
+import { withSpan } from "../observability/tracer.js";
 import logger from "../observability/logger.js";
 
 const BLOOM_KEY = "bloom:urls";
@@ -42,58 +43,72 @@ export const getHashOffsets = (key, bitSize = BIT_SIZE, numHashes = NUM_HASHES) 
 };
 
 export const addToBloomFilter = async (shortCode) => {
-  if (!shortCode || !isRedisConnected()) return false;
+  return withSpan("bloom.add", { "url.short_code": shortCode || "" }, async (span) => {
+    if (!shortCode || !isRedisConnected()) {
+      span.setAttribute("bloom.skipped", true);
+      return false;
+    }
 
-  try {
-    const client = getRedisClient();
-    const offsets = getHashOffsets(shortCode);
+    try {
+      const client = getRedisClient();
+      const offsets = getHashOffsets(shortCode);
 
-    // Bundle all 5 SETBIT operations in a single pipelined roundtrip
-    const multi = client.multi();
-    offsets.forEach((offset) => multi.setBit(BLOOM_KEY, offset, 1));
-    await multi.exec();
+      // Bundle all 5 SETBIT operations in a single pipelined roundtrip
+      const multi = client.multi();
+      offsets.forEach((offset) => multi.setBit(BLOOM_KEY, offset, 1));
+      await multi.exec();
 
-    return true;
-  } catch (error) {
-    logger.error({ event: "bloom_add_failed", shortCode, err: error }, "BloomFilter Redis add failed");
-    return false;
-  }
+      span.setAttribute("bloom.added", true);
+      return true;
+    } catch (error) {
+      logger.error({ event: "bloom_add_failed", shortCode, err: error }, "BloomFilter Redis add failed");
+      return false;
+    }
+  });
 };
 
 export const checkBloomFilter = async (shortCode) => {
-  if (!shortCode) {
-    bloomFilterChecksTotal.inc({ result: "empty" });
-    return false;
-  }
+  return withSpan("bloom.check", { "url.short_code": shortCode || "" }, async (span) => {
+    if (!shortCode) {
+      bloomFilterChecksTotal.inc({ result: "empty" });
+      span.setAttribute("bloom.result", "empty");
+      return false;
+    }
 
-  // Fail-Open: If Redis is offline, allow request through to MongoDB to avoid false 404s
-  if (!isRedisConnected()) {
-    bloomFilterChecksTotal.inc({ result: "fail_open" });
-    return true;
-  }
+    // Fail-Open: If Redis is offline, allow request through to MongoDB to avoid false 404s
+    if (!isRedisConnected()) {
+      bloomFilterChecksTotal.inc({ result: "fail_open" });
+      span.setAttribute("bloom.result", "fail_open");
+      return true;
+    }
 
-  try {
-    const client = getRedisClient();
-    const offsets = getHashOffsets(shortCode);
+    try {
+      const client = getRedisClient();
+      const offsets = getHashOffsets(shortCode);
 
-    // Bundle all 5 GETBIT operations in a single pipelined roundtrip
-    const multi = client.multi();
-    offsets.forEach((offset) => multi.getBit(BLOOM_KEY, offset));
-    const results = await multi.exec();
+      // Bundle all 5 GETBIT operations in a single pipelined roundtrip
+      const multi = client.multi();
+      offsets.forEach((offset) => multi.getBit(BLOOM_KEY, offset));
+      const results = await multi.exec();
 
-    // If every bit is 1, the item might exist; if any bit is 0, it 100% does NOT exist
-    const mightExist = results.every((bit) => bit === 1);
-    bloomFilterChecksTotal.inc({ result: mightExist ? "pass" : "reject" });
-    return mightExist;
-  } catch (error) {
-    bloomFilterChecksTotal.inc({ result: "error" });
-    logger.warn(
-      { event: "bloom_check_fail_open", shortCode, err: error },
-      "BloomFilter Redis check failed; failing open",
-    );
-    // Fail-Open on error: let request proceed to cache/DB rather than giving false 404
-    return true;
-  }
+      // If every bit is 1, the item might exist; if any bit is 0, it 100% does NOT exist
+      const mightExist = results.every((bit) => bit === 1);
+      const outcome = mightExist ? "pass" : "reject";
+      bloomFilterChecksTotal.inc({ result: outcome });
+      span.setAttribute("bloom.result", outcome);
+      span.setAttribute("bloom.might_exist", mightExist);
+      return mightExist;
+    } catch (error) {
+      bloomFilterChecksTotal.inc({ result: "error" });
+      span.setAttribute("bloom.result", "error");
+      logger.warn(
+        { event: "bloom_check_fail_open", shortCode, err: error },
+        "BloomFilter Redis check failed; failing open",
+      );
+      // Fail-Open on error: let request proceed to cache/DB rather than giving false 404
+      return true;
+    }
+  });
 };
 
 export const hydrateBloomFilter = async () => {
