@@ -1,4 +1,5 @@
 import { createClient } from "redis";
+import logger from "../observability/logger.js";
 
 let redisClient = null;
 let isRedisAvailable = false;
@@ -22,7 +23,10 @@ export const connectRedis = async () => {
     const redisUri = process.env.REDIS_URI;
 
     if (!redisUri) {
-      console.warn("REDIS_URI is not configured. Cache and Bloom filter disabled.");
+      logger.warn(
+        { event: "redis_not_configured" },
+        "REDIS_URI is not configured. Cache and Bloom filter disabled.",
+      );
       isRedisAvailable = false;
       return;
     }
@@ -44,24 +48,24 @@ export const connectRedis = async () => {
     redisClient = createClient(clientOptions);
 
     redisClient.on("error", (err) => {
-      console.error("Redis Error:", err.message || err);
+      logger.error({ event: "redis_error", err }, "Redis client error");
       isRedisAvailable = false;
     });
 
     redisClient.on("connect", () => {
-      console.log("Redis Connected");
+      logger.info({ event: "redis_connected" }, "Redis Connected");
     });
 
     redisClient.on("ready", () => {
-      console.log("Redis Ready");
+      logger.info({ event: "redis_ready" }, "Redis Ready");
       isRedisAvailable = true;
     });
 
     await redisClient.connect();
     isRedisAvailable = true;
-    console.log("Redis Cloud Connected Successfully");
+    logger.info({ event: "redis_connected_success" }, "Redis connected successfully");
   } catch (error) {
-    console.error("Failed to connect to Redis Cloud:", error.message || error);
+    logger.error({ event: "redis_connect_failed", err: error }, "Failed to connect to Redis");
     isRedisAvailable = false;
   }
 };

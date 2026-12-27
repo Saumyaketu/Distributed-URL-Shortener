@@ -2,6 +2,7 @@ import Analytics from "../models/Analytics.js";
 import Url from "../models/Url.js";
 import { UAParser } from "ua-parser-js";
 import mongoose from "mongoose";
+import logger from "../observability/logger.js";
 
 export const recordClick = async ({
   urlId,
@@ -17,7 +18,7 @@ export const recordClick = async ({
       referrer,
     });
   } catch (error) {
-    console.error("Failed to record analytics:", error.message);
+    logger.error({ event: "analytics_record_failed", urlId, err: error }, "Failed to record analytics");
   }
 };
 

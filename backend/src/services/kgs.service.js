@@ -1,6 +1,7 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
 import { encodeBase62 } from "../utils/base62.js";
 import Counter from "../models/Counter.js";
+import logger from "../observability/logger.js";
 
 const KEY_POOL_KEY = "key_pool:available";
 const RANGE_COUNTER_KEY = "key_pool:range_counter";
@@ -30,7 +31,10 @@ const ensureCounterInitialized = async () => {
             }
           }
         } catch (redisErr) {
-          console.warn("[KGS] Could not read Redis counter during initialization:", redisErr.message);
+          logger.warn(
+            { event: "kgs_redis_counter_read_failed", err: redisErr },
+            "Could not read Redis counter during initialization",
+          );
         }
       }
 
@@ -40,12 +44,15 @@ const ensureCounterInitialized = async () => {
           { $setOnInsert: { value: startingValue } },
           { upsert: true }
         );
-        console.log(`[KGS] Migrated range counter to MongoDB Counter model at starting value: ${startingValue}`);
+        logger.info(
+          { event: "kgs_counter_migrated", startingValue },
+          `Migrated range counter to MongoDB Counter model at ${startingValue}`,
+        );
       }
     }
     isMigrated = true;
   } catch (err) {
-    console.error("[KGS] Error checking counter initialization:", err.message);
+    logger.error({ event: "kgs_counter_init_error", err }, "Error checking counter initialization");
   }
 };
 
@@ -64,7 +71,7 @@ export const allocateRangeBlock = async (blockSize = DEFAULT_BATCH_SIZE) => {
     const startId = endId - blockSize + 1;
     return { startId, endId };
   } catch (error) {
-    console.error("MongoDB range allocation failed:", error.message);
+    logger.error({ event: "kgs_range_allocation_failed", blockSize, err: error }, "MongoDB range allocation failed");
     throw new Error("Failed to allocate ID range block");
   }
 };
@@ -84,7 +91,7 @@ export const replenishKeyPool = async ({
   batchSize = DEFAULT_BATCH_SIZE,
 } = {}) => {
   if (!isRedisConnected()) {
-    console.warn("Cannot replenish Redis key pool: Redis is not connected.");
+    logger.warn({ event: "kgs_replenish_skipped_redis_offline" }, "Cannot replenish Redis key pool: Redis not connected");
     return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
   }
 
@@ -96,8 +103,9 @@ export const replenishKeyPool = async ({
       return { replenished: false, generatedCount: 0, currentPoolSize };
     }
 
-    console.log(
-      `[KGS] Key pool below watermark (${currentPoolSize} < ${lowWatermark}). Replenishing ${batchSize} keys...`,
+    logger.info(
+      { event: "kgs_pool_replenishing", currentPoolSize, lowWatermark, batchSize },
+      `Key pool below watermark (${currentPoolSize} < ${lowWatermark}); replenishing ${batchSize} keys`,
     );
 
     const { startId, endId } = await allocateRangeBlock(batchSize);
@@ -111,7 +119,10 @@ export const replenishKeyPool = async ({
     }
 
     const newPoolSize = await client.lLen(KEY_POOL_KEY);
-    console.log(`[KGS] Key pool replenished. New pool size: ${newPoolSize}`);
+    logger.info(
+      { event: "kgs_pool_replenished", generatedCount: keys.length, newPoolSize },
+      `Key pool replenished. New pool size: ${newPoolSize}`,
+    );
 
     return {
       replenished: true,
@@ -119,7 +130,7 @@ export const replenishKeyPool = async ({
       currentPoolSize: newPoolSize,
     };
   } catch (error) {
-    console.error("[KGS] Error replenishing key pool:", error.message);
+    logger.error({ event: "kgs_replenish_failed", err: error }, "Error replenishing key pool");
     return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
   }
 };
@@ -131,7 +142,7 @@ export const getKeyPoolLength = async () => {
     const client = getRedisClient();
     return await client.lLen(KEY_POOL_KEY);
   } catch (error) {
-    console.error("[KGS] Failed to read key pool length:", error.message);
+    logger.error({ event: "kgs_pool_length_failed", err: error }, "Failed to read key pool length");
     return 0;
   }
 };
@@ -157,7 +168,7 @@ export const popKeysFromRedis = async (count = 1) => {
     if (!popped) return [];
     return Array.isArray(popped) ? popped : [popped];
   } catch (error) {
-    console.error("[KGS] Error popping keys from Redis pool:", error.message);
+    logger.error({ event: "kgs_pop_keys_failed", count, err: error }, "Error popping keys from Redis pool");
     return [];
   }
 };

@@ -1,18 +1,19 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import morgan from "morgan";
 import cookieParser from "cookie-parser";
 
 import authRoutes from "./routes/auth.routes.js";
 import urlRoutes from "./routes/url.routes.js";
 import analyticsRoutes from "./routes/analytics.routes.js";
 
+import { correlationMiddleware } from "./middleware/correlation.middleware.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 import { redirectUrl } from "./controllers/url.controller.js";
 
 const app = express();
 
+app.set("trust proxy", 1);
 app.use(express.json());
 app.use(cookieParser());
 
@@ -25,7 +26,7 @@ app.use(
 );
 
 app.use(helmet());
-app.use(morgan("dev"));
+app.use(correlationMiddleware);
 
 app.get("/", (req, res) => {
   res.json({
@@ -36,7 +37,6 @@ app.get("/", (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/urls", urlRoutes);
-app.set("trust proxy", 1);
 app.use("/api/analytics", analyticsRoutes);
 
 app.get("/:shortCode", redirectUrl);

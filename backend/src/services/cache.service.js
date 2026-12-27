@@ -1,4 +1,5 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
+import logger from "../observability/logger.js";
 
 export const getCachedUrl = async (shortCode) => {
   if (!isRedisConnected()) return null;
@@ -8,7 +9,7 @@ export const getCachedUrl = async (shortCode) => {
     const data = await client.get(`url:${shortCode}`);
     return data ? JSON.parse(data) : null;
   } catch (error) {
-    console.error(`Redis get failed for url:${shortCode}:`, error.message);
+    logger.error({ event: "redis_cache_get_failed", shortCode, err: error }, "Redis cache get failed");
     return null;
   }
 };
@@ -24,7 +25,7 @@ export const cacheUrl = async (shortCode, urlData, ttlSeconds = null) => {
       EX: expirationTime,
     });
   } catch (error) {
-    console.error(`Redis set failed for url:${shortCode}:`, error.message);
+    logger.error({ event: "redis_cache_set_failed", shortCode, err: error }, "Redis cache set failed");
   }
 };
 
@@ -35,6 +36,6 @@ export const deleteCachedUrl = async (shortCode) => {
     const client = getRedisClient();
     await client.del(`url:${shortCode}`);
   } catch (error) {
-    console.error(`Redis delete failed for url:${shortCode}:`, error.message);
+    logger.error({ event: "redis_cache_del_failed", shortCode, err: error }, "Redis cache delete failed");
   }
 };

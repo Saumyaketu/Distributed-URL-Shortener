@@ -4,6 +4,7 @@ import {
   allocateRangeBlock,
   generateKeysForRange,
 } from "./kgs.service.js";
+import logger from "../observability/logger.js";
 
 const LOCAL_MIN_WATERMARK = 50;
 const LOCAL_REFILL_BATCH = 200;
@@ -24,7 +25,7 @@ const refillLocalBuffer = async (count = LOCAL_REFILL_BATCH) => {
       }
     } else if (keys.length < count) {
       replenishKeyPool({ batchSize: 5000 }).catch((e) =>
-        console.error("[TokenBuffer] Async KGS replenishment failed:", e.message),
+        logger.error({ event: "token_buffer_async_replenish_failed", err: e }, "Async KGS replenishment failed"),
       );
     }
 
@@ -32,7 +33,7 @@ const refillLocalBuffer = async (count = LOCAL_REFILL_BATCH) => {
       buffer.push(...keys);
     }
   } catch (error) {
-    console.error("[TokenBuffer] Error refilling local buffer:", error.message);
+    logger.error({ event: "token_buffer_refill_failed", err: error }, "Error refilling local token buffer");
   }
 };
 
@@ -53,9 +54,9 @@ const emergencyFallbackKey = async () => {
 
     return assignedKey;
   } catch (error) {
-    console.error(
-      "[TokenBuffer] Emergency fallback generation failed:",
-      error.message,
+    logger.error(
+      { event: "token_buffer_emergency_fallback_failed", err: error },
+      "Emergency fallback key generation failed",
     );
     throw new Error("Unable to generate short code. System unavailable.");
   }
@@ -63,10 +64,11 @@ const emergencyFallbackKey = async () => {
 
 // Exported Public API
 export const initTokenBuffer = async () => {
-  console.log("[TokenBuffer] Initializing in-memory token buffer...");
+  logger.info({ event: "token_buffer_init_started" }, "Initializing in-memory token buffer");
   await refillLocalBuffer(LOCAL_REFILL_BATCH);
-  console.log(
-    `[TokenBuffer] In-memory buffer initialized with ${buffer.length} short codes.`,
+  logger.info(
+    { event: "token_buffer_initialized", bufferedCount: buffer.length },
+    `In-memory buffer initialized with ${buffer.length} short codes`,
   );
 };
 
@@ -82,8 +84,9 @@ export const acquireKey = async () => {
 
   if (buffer.length > 0) return buffer.shift();
 
-  console.warn(
-    "[TokenBuffer] Redis pool empty or offline. Engaging emergency range fallback...",
+  logger.warn(
+    { event: "token_buffer_emergency_fallback" },
+    "Redis pool empty or offline; engaging emergency range fallback",
   );
   return await emergencyFallbackKey();
 };

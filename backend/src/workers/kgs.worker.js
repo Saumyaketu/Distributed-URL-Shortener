@@ -9,6 +9,9 @@ import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_LOW_WATERMARK,
 } from "../services/kgs.service.js";
+import logger, { setServiceName } from "../observability/logger.js";
+
+setServiceName(process.env.SERVICE_NAME || "url-shortener-kgs-worker");
 
 const CHECK_INTERVAL_MS = parseInt(process.env.KGS_CHECK_INTERVAL_MS || "5000", 10);
 const TARGET_WATERMARK = parseInt(
@@ -30,8 +33,14 @@ const runKgsCycle = async () => {
     if (isRedisConnected()) {
       const currentCount = await getKeyPoolLength();
       if (currentCount < TARGET_WATERMARK) {
-        console.log(
-          `[KGS Worker] Pool size (${currentCount}) < Watermark (${TARGET_WATERMARK}). Generating ${BATCH_SIZE} keys...`,
+        logger.info(
+          {
+            event: "kgs_worker_replenishing",
+            currentPoolSize: currentCount,
+            lowWatermark: TARGET_WATERMARK,
+            batchSize: BATCH_SIZE,
+          },
+          `Pool size (${currentCount}) < Watermark (${TARGET_WATERMARK}); generating ${BATCH_SIZE} keys`,
         );
         const result = await replenishKeyPool({
           lowWatermark: TARGET_WATERMARK,
@@ -39,16 +48,21 @@ const runKgsCycle = async () => {
         });
 
         if (result.replenished) {
-          console.log(
-            `[KGS Worker] Generated ${result.generatedCount} keys. Total pool size: ${result.currentPoolSize}`,
+          logger.info(
+            {
+              event: "kgs_worker_replenished",
+              generatedCount: result.generatedCount,
+              currentPoolSize: result.currentPoolSize,
+            },
+            `Generated ${result.generatedCount} keys; total pool size: ${result.currentPoolSize}`,
           );
         }
       }
     } else {
-      console.warn("[KGS Worker] Redis disconnected. Waiting for reconnection...");
+      logger.warn({ event: "kgs_worker_redis_disconnected" }, "Redis disconnected; waiting for reconnection");
     }
   } catch (error) {
-    console.error("[KGS Worker] Cycle error:", error.message);
+    logger.error({ event: "kgs_worker_cycle_error", err: error }, "KGS worker cycle error");
   } finally {
     if (isRunning) {
       checkTimer = setTimeout(runKgsCycle, CHECK_INTERVAL_MS);
@@ -57,12 +71,15 @@ const runKgsCycle = async () => {
 };
 
 const startWorker = async () => {
-  console.log("==========================================");
-  console.log("Starting Key Generation Service (KGS) Worker");
-  console.log(`- Low Watermark: ${TARGET_WATERMARK}`);
-  console.log(`- Batch Size:    ${BATCH_SIZE}`);
-  console.log(`- Poll Interval: ${CHECK_INTERVAL_MS}ms`);
-  console.log("==========================================");
+  logger.info(
+    {
+      event: "kgs_worker_starting",
+      lowWatermark: TARGET_WATERMARK,
+      batchSize: BATCH_SIZE,
+      checkIntervalMs: CHECK_INTERVAL_MS,
+    },
+    "Starting Key Generation Service (KGS) Worker",
+  );
 
   try {
     await connectDB();
@@ -71,13 +88,13 @@ const startWorker = async () => {
     // Run first cycle immediately
     await runKgsCycle();
   } catch (error) {
-    console.error("[KGS Worker] Startup failed:", error.message);
+    logger.fatal({ event: "kgs_worker_startup_failed", err: error }, "KGS Worker startup failed");
     process.exit(1);
   }
 };
 
 const shutdown = () => {
-  console.log("\n[KGS Worker] Shutting down gracefully...");
+  logger.info({ event: "kgs_worker_shutdown" }, "Shutting down KGS Worker gracefully");
   isRunning = false;
   if (checkTimer) clearTimeout(checkTimer);
   process.exit(0);

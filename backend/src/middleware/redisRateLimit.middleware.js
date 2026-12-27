@@ -1,4 +1,5 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
+import logger from "../observability/logger.js";
 
 // In-memory fallback rate limiter for when Redis is offline
 const memoryStore = new Map();
@@ -40,7 +41,7 @@ const handleRateLimitInMemory = (key, windowInSeconds, maxRequests, res, next) =
     res.setHeader("X-RateLimit-Remaining", maxRequests - entry.count);
     return next();
   } catch (err) {
-    console.error("In-memory rate limiter error:", err.message);
+    logger.error({ event: "rate_limit_memory_error", err }, "In-memory rate limiter error");
     next();
   }
 };
@@ -82,14 +83,17 @@ export const createRateLimiter = ({ windowInSeconds, maxRequests, prefix }) => {
           res.setHeader("X-RateLimit-Remaining", maxRequests - (count + 1));
           return next();
         } catch (redisError) {
-          console.warn(`Redis rate limiter failed. Falling back to in-memory store:`, redisError.message);
+          logger.warn(
+            { event: "rate_limit_redis_fallback", prefix, err: redisError },
+            "Redis rate limiter failed. Falling back to in-memory store",
+          );
           return handleRateLimitInMemory(key, windowInSeconds, maxRequests, res, next);
         }
       } else {
         return handleRateLimitInMemory(key, windowInSeconds, maxRequests, res, next);
       }
     } catch (error) {
-      console.error("Rate limiter error:", error.message);
+      logger.error({ event: "rate_limit_error", prefix, err: error }, "Rate limiter error");
       next();
     }
   };

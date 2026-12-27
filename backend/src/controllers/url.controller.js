@@ -13,6 +13,7 @@ import {
   deleteCachedUrl,
 } from "../services/cache.service.js";
 import { checkBloomFilter } from "../services/bloom.service.js";
+import logger from "../observability/logger.js";
 
 export const createUrl = async (req, res, next) => {
   try {
@@ -69,11 +70,11 @@ export const redirectUrl = async (req, res, next) => {
         cachedUrl = cached;
       }
     } catch (err) {
-      console.error("Cache read failed:", err.message);
+      logger.error({ event: "cache_read_failed", shortCode, err }, "Cache read failed");
     }
 
     if (cachedUrl) {
-      console.log(`CACHE HIT: ${shortCode}`);
+      logger.debug({ event: "cache_hit", shortCode }, "Redirect cache hit");
 
       const isExpired =
         cachedUrl.isExpired ||
@@ -89,7 +90,10 @@ export const redirectUrl = async (req, res, next) => {
               86400,
             );
           } catch (err) {
-            console.error("Failed to update tombstone cache key:", err.message);
+            logger.error(
+              { event: "tombstone_cache_update_failed", shortCode, err },
+              "Failed to update tombstone cache key",
+            );
           }
         }
 
@@ -102,12 +106,12 @@ export const redirectUrl = async (req, res, next) => {
         ipAddress: req.ip,
         userAgent: req.headers["user-agent"],
         referrer: req.headers.referer || "Direct",
-      }).catch(console.error);
+      }).catch((err) => logger.error({ event: "analytics_async_error", err }, "Async click recording failed"));
 
       return res.redirect(cachedUrl.originalUrl);
     }
 
-    console.log(`CACHE MISS: ${shortCode}`);
+    logger.debug({ event: "cache_miss", shortCode }, "Redirect cache miss");
 
     const url = await getUrlByShortCode(shortCode);
 
@@ -127,7 +131,10 @@ export const redirectUrl = async (req, res, next) => {
           86400,
         );
       } catch (err) {
-        console.error("Failed to cache expired tombstone:", err.message);
+        logger.error(
+          { event: "tombstone_cache_write_failed", shortCode, err },
+          "Failed to cache expired tombstone",
+        );
       }
 
       const frontendUrl = process.env.CORS_ORIGIN;
@@ -149,7 +156,7 @@ export const redirectUrl = async (req, res, next) => {
 
       await cacheUrl(shortCode, dataToCache, ttlSeconds);
     } catch (err) {
-      console.error("Cache write failed:", err.message);
+      logger.error({ event: "cache_write_failed", shortCode, err }, "Cache write failed");
     }
 
     recordClick({
@@ -157,7 +164,7 @@ export const redirectUrl = async (req, res, next) => {
       ipAddress: req.ip,
       userAgent: req.headers["user-agent"],
       referrer: req.headers.referer || "Direct",
-    }).catch(console.error);
+    }).catch((err) => logger.error({ event: "analytics_async_error", err }, "Async click recording failed"));
 
     return res.redirect(url.originalUrl);
   } catch (error) {

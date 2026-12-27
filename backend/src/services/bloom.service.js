@@ -1,5 +1,6 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
 import Url from "../models/Url.js";
+import logger from "../observability/logger.js";
 
 const BLOOM_KEY = "bloom:urls";
 const BIT_SIZE = 8 * 1024 * 1024; // (1 MB in Redis)
@@ -53,7 +54,7 @@ export const addToBloomFilter = async (shortCode) => {
 
     return true;
   } catch (error) {
-    console.error(`[BloomFilter] Redis add failed for "${shortCode}":`, error.message);
+    logger.error({ event: "bloom_add_failed", shortCode, err: error }, "BloomFilter Redis add failed");
     return false;
   }
 };
@@ -76,9 +77,9 @@ export const checkBloomFilter = async (shortCode) => {
     // If every bit is 1, the item might exist; if any bit is 0, it 100% does NOT exist
     return results.every((bit) => bit === 1);
   } catch (error) {
-    console.error(
-      `[BloomFilter] Redis check failed for "${shortCode}". Failing open:`,
-      error.message,
+    logger.warn(
+      { event: "bloom_check_fail_open", shortCode, err: error },
+      "BloomFilter Redis check failed; failing open",
     );
     // Fail-Open on error: let request proceed to cache/DB rather than giving false 404
     return true;
@@ -87,12 +88,12 @@ export const checkBloomFilter = async (shortCode) => {
 
 export const hydrateBloomFilter = async () => {
   if (!isRedisConnected()) {
-    console.warn("[BloomFilter] Redis not connected. Skipping Bloom hydration.");
+    logger.warn({ event: "bloom_hydration_skipped" }, "Redis not connected. Skipping Bloom hydration");
     return { hydratedCount: 0 };
   }
 
   try {
-    console.log("[BloomFilter] Streaming Bloom filter hydration from MongoDB cursor...");
+    logger.info({ event: "bloom_hydration_started" }, "Streaming Bloom filter hydration from MongoDB cursor");
     const client = getRedisClient();
     const cursor = Url.find({ isActive: true })
       .select("shortCode")
@@ -127,12 +128,13 @@ export const hydrateBloomFilter = async () => {
       await multi.exec();
     }
 
-    console.log(
-      `[BloomFilter] Successfully hydrated ${totalCount} active URLs into Bloom filter via streaming cursor.`,
+    logger.info(
+      { event: "bloom_hydration_completed", hydratedCount: totalCount },
+      `Successfully hydrated ${totalCount} active URLs into Bloom filter`,
     );
     return { hydratedCount: totalCount };
   } catch (error) {
-    console.error("[BloomFilter] Hydration error:", error.message);
+    logger.error({ event: "bloom_hydration_failed", err: error }, "BloomFilter hydration error");
     return { hydratedCount: 0 };
   }
 };
