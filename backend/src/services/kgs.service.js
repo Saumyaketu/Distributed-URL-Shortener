@@ -1,6 +1,10 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
 import { encodeBase62 } from "../utils/base62.js";
 import Counter from "../models/Counter.js";
+import {
+  kgsReplenishRunsTotal,
+  kgsKeysGeneratedTotal,
+} from "../observability/metrics.js";
 import logger from "../observability/logger.js";
 
 const KEY_POOL_KEY = "key_pool:available";
@@ -91,6 +95,7 @@ export const replenishKeyPool = async ({
   batchSize = DEFAULT_BATCH_SIZE,
 } = {}) => {
   if (!isRedisConnected()) {
+    kgsReplenishRunsTotal.inc({ status: "redis_offline" });
     logger.warn({ event: "kgs_replenish_skipped_redis_offline" }, "Cannot replenish Redis key pool: Redis not connected");
     return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
   }
@@ -100,6 +105,7 @@ export const replenishKeyPool = async ({
     const currentPoolSize = await client.lLen(KEY_POOL_KEY);
 
     if (currentPoolSize >= lowWatermark) {
+      kgsReplenishRunsTotal.inc({ status: "skipped" });
       return { replenished: false, generatedCount: 0, currentPoolSize };
     }
 
@@ -119,6 +125,8 @@ export const replenishKeyPool = async ({
     }
 
     const newPoolSize = await client.lLen(KEY_POOL_KEY);
+    kgsReplenishRunsTotal.inc({ status: "replenished" });
+    kgsKeysGeneratedTotal.inc(keys.length);
     logger.info(
       { event: "kgs_pool_replenished", generatedCount: keys.length, newPoolSize },
       `Key pool replenished. New pool size: ${newPoolSize}`,
@@ -130,6 +138,7 @@ export const replenishKeyPool = async ({
       currentPoolSize: newPoolSize,
     };
   } catch (error) {
+    kgsReplenishRunsTotal.inc({ status: "error" });
     logger.error({ event: "kgs_replenish_failed", err: error }, "Error replenishing key pool");
     return { replenished: false, generatedCount: 0, currentPoolSize: 0 };
   }

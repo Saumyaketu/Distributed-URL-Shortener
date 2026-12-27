@@ -1,4 +1,5 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
+import { rateLimitDecisionsTotal } from "../observability/metrics.js";
 import logger from "../observability/logger.js";
 
 // In-memory fallback rate limiter for when Redis is offline
@@ -14,7 +15,7 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000).unref();
 
-const handleRateLimitInMemory = (key, windowInSeconds, maxRequests, res, next) => {
+const handleRateLimitInMemory = (key, prefix, windowInSeconds, maxRequests, res, next) => {
   try {
     const now = Date.now();
     const entry = memoryStore.get(key);
@@ -23,12 +24,14 @@ const handleRateLimitInMemory = (key, windowInSeconds, maxRequests, res, next) =
       memoryStore.set(key, { count: 1, expiresAt: now + windowInSeconds * 1000 });
       res.setHeader("X-RateLimit-Limit", maxRequests);
       res.setHeader("X-RateLimit-Remaining", maxRequests - 1);
+      rateLimitDecisionsTotal.inc({ limiter: prefix, store: "memory", decision: "allowed" });
       return next();
     }
 
     if (entry.count >= maxRequests) {
       res.setHeader("X-RateLimit-Limit", maxRequests);
       res.setHeader("X-RateLimit-Remaining", 0);
+      rateLimitDecisionsTotal.inc({ limiter: prefix, store: "memory", decision: "blocked" });
       return res.status(429).json({
         success: false,
         message: "Too many requests.",
@@ -39,8 +42,10 @@ const handleRateLimitInMemory = (key, windowInSeconds, maxRequests, res, next) =
     entry.count += 1;
     res.setHeader("X-RateLimit-Limit", maxRequests);
     res.setHeader("X-RateLimit-Remaining", maxRequests - entry.count);
+    rateLimitDecisionsTotal.inc({ limiter: prefix, store: "memory", decision: "allowed" });
     return next();
   } catch (err) {
+    rateLimitDecisionsTotal.inc({ limiter: prefix, store: "memory", decision: "error" });
     logger.error({ event: "rate_limit_memory_error", err }, "In-memory rate limiter error");
     next();
   }
@@ -63,6 +68,7 @@ export const createRateLimiter = ({ windowInSeconds, maxRequests, prefix }) => {
             });
             res.setHeader("X-RateLimit-Limit", maxRequests);
             res.setHeader("X-RateLimit-Remaining", maxRequests - 1);
+            rateLimitDecisionsTotal.inc({ limiter: prefix, store: "redis", decision: "allowed" });
             return next();
           }
 
@@ -71,6 +77,7 @@ export const createRateLimiter = ({ windowInSeconds, maxRequests, prefix }) => {
           if (count >= maxRequests) {
             res.setHeader("X-RateLimit-Limit", maxRequests);
             res.setHeader("X-RateLimit-Remaining", 0);
+            rateLimitDecisionsTotal.inc({ limiter: prefix, store: "redis", decision: "blocked" });
             return res.status(429).json({
               success: false,
               message: "Too many requests.",
@@ -81,18 +88,20 @@ export const createRateLimiter = ({ windowInSeconds, maxRequests, prefix }) => {
           await client.incr(key);
           res.setHeader("X-RateLimit-Limit", maxRequests);
           res.setHeader("X-RateLimit-Remaining", maxRequests - (count + 1));
+          rateLimitDecisionsTotal.inc({ limiter: prefix, store: "redis", decision: "allowed" });
           return next();
         } catch (redisError) {
           logger.warn(
             { event: "rate_limit_redis_fallback", prefix, err: redisError },
             "Redis rate limiter failed. Falling back to in-memory store",
           );
-          return handleRateLimitInMemory(key, windowInSeconds, maxRequests, res, next);
+          return handleRateLimitInMemory(key, prefix, windowInSeconds, maxRequests, res, next);
         }
       } else {
-        return handleRateLimitInMemory(key, windowInSeconds, maxRequests, res, next);
+        return handleRateLimitInMemory(key, prefix, windowInSeconds, maxRequests, res, next);
       }
     } catch (error) {
+      rateLimitDecisionsTotal.inc({ limiter: prefix, store: "unknown", decision: "error" });
       logger.error({ event: "rate_limit_error", prefix, err: error }, "Rate limiter error");
       next();
     }

@@ -1,5 +1,6 @@
 import { getRedisClient, isRedisConnected } from "../config/redis.js";
 import Url from "../models/Url.js";
+import { bloomFilterChecksTotal } from "../observability/metrics.js";
 import logger from "../observability/logger.js";
 
 const BLOOM_KEY = "bloom:urls";
@@ -60,10 +61,16 @@ export const addToBloomFilter = async (shortCode) => {
 };
 
 export const checkBloomFilter = async (shortCode) => {
-  if (!shortCode) return false;
+  if (!shortCode) {
+    bloomFilterChecksTotal.inc({ result: "empty" });
+    return false;
+  }
 
   // Fail-Open: If Redis is offline, allow request through to MongoDB to avoid false 404s
-  if (!isRedisConnected()) return true; 
+  if (!isRedisConnected()) {
+    bloomFilterChecksTotal.inc({ result: "fail_open" });
+    return true;
+  }
 
   try {
     const client = getRedisClient();
@@ -75,8 +82,11 @@ export const checkBloomFilter = async (shortCode) => {
     const results = await multi.exec();
 
     // If every bit is 1, the item might exist; if any bit is 0, it 100% does NOT exist
-    return results.every((bit) => bit === 1);
+    const mightExist = results.every((bit) => bit === 1);
+    bloomFilterChecksTotal.inc({ result: mightExist ? "pass" : "reject" });
+    return mightExist;
   } catch (error) {
+    bloomFilterChecksTotal.inc({ result: "error" });
     logger.warn(
       { event: "bloom_check_fail_open", shortCode, err: error },
       "BloomFilter Redis check failed; failing open",

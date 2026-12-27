@@ -6,8 +6,10 @@ import cookieParser from "cookie-parser";
 import authRoutes from "./routes/auth.routes.js";
 import urlRoutes from "./routes/url.routes.js";
 import analyticsRoutes from "./routes/analytics.routes.js";
+import observabilityRoutes from "./routes/observability.routes.js";
 
 import { correlationMiddleware } from "./middleware/correlation.middleware.js";
+import { metricsMiddleware } from "./middleware/metrics.middleware.js";
 import { errorHandler } from "./middleware/error.middleware.js";
 import { redirectUrl } from "./controllers/url.controller.js";
 
@@ -27,6 +29,9 @@ app.use(
 
 app.use(helmet());
 app.use(correlationMiddleware);
+app.use(metricsMiddleware);
+
+app.use(observabilityRoutes);
 
 app.get("/", (req, res) => {
   res.json({

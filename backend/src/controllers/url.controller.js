@@ -13,6 +13,7 @@ import {
   deleteCachedUrl,
 } from "../services/cache.service.js";
 import { checkBloomFilter } from "../services/bloom.service.js";
+import { urlRedirectsTotal } from "../observability/metrics.js";
 import logger from "../observability/logger.js";
 
 export const createUrl = async (req, res, next) => {
@@ -56,6 +57,7 @@ export const redirectUrl = async (req, res, next) => {
     // Fast-path Bloom Filter Check (Cache Penetration / DDoS Defense)
     const mightExist = await checkBloomFilter(shortCode);
     if (!mightExist) {
+      urlRedirectsTotal.inc({ outcome: "bloom_reject" });
       return res.status(404).json({
         success: false,
         message: "URL not found",
@@ -97,10 +99,12 @@ export const redirectUrl = async (req, res, next) => {
           }
         }
 
+        urlRedirectsTotal.inc({ outcome: "tombstone_hit" });
         const frontendUrl = process.env.CORS_ORIGIN;
         return res.redirect(`${frontendUrl}/expired`);
       }
 
+      urlRedirectsTotal.inc({ outcome: "cache_hit" });
       recordClick({
         urlId: cachedUrl.urlId,
         ipAddress: req.ip,
@@ -113,9 +117,22 @@ export const redirectUrl = async (req, res, next) => {
 
     logger.debug({ event: "cache_miss", shortCode }, "Redirect cache miss");
 
-    const url = await getUrlByShortCode(shortCode);
+    let url;
+    try {
+      url = await getUrlByShortCode(shortCode);
+    } catch (err) {
+      if (err.message === "URL not found") {
+        urlRedirectsTotal.inc({ outcome: "not_found" });
+        return res.status(404).json({
+          success: false,
+          message: "URL not found",
+        });
+      }
+      throw err;
+    }
 
     if (!url) {
+      urlRedirectsTotal.inc({ outcome: "not_found" });
       return res.status(404).json({
         success: false,
         message: "URL not found",
@@ -137,6 +154,7 @@ export const redirectUrl = async (req, res, next) => {
         );
       }
 
+      urlRedirectsTotal.inc({ outcome: "expired" });
       const frontendUrl = process.env.CORS_ORIGIN;
       return res.redirect(`${frontendUrl}/expired`);
     }
@@ -159,6 +177,7 @@ export const redirectUrl = async (req, res, next) => {
       logger.error({ event: "cache_write_failed", shortCode, err }, "Cache write failed");
     }
 
+    urlRedirectsTotal.inc({ outcome: "cache_miss" });
     recordClick({
       urlId: url._id,
       ipAddress: req.ip,

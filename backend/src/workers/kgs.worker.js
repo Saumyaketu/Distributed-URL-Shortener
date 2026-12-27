@@ -1,6 +1,8 @@
 import dotenv from "dotenv";
 dotenv.config();
 
+import http from "node:http";
+import mongoose from "mongoose";
 import connectDB from "../config/db.js";
 import { connectRedis, isRedisConnected } from "../config/redis.js";
 import {
@@ -9,9 +11,22 @@ import {
   DEFAULT_BATCH_SIZE,
   DEFAULT_LOW_WATERMARK,
 } from "../services/kgs.service.js";
+import {
+  metricsRegistry,
+  registerMetricCollectors,
+} from "../observability/metrics.js";
 import logger, { setServiceName } from "../observability/logger.js";
 
-setServiceName(process.env.SERVICE_NAME || "url-shortener-kgs-worker");
+const WORKER_SERVICE_NAME = process.env.SERVICE_NAME || "url-shortener-kgs-worker";
+setServiceName(WORKER_SERVICE_NAME);
+
+const WORKER_METRICS_PORT = parseInt(process.env.WORKER_METRICS_PORT || "9091", 10);
+
+registerMetricCollectors({
+  getPoolDepth: getKeyPoolLength,
+  isMongoConnected: () => mongoose.connection.readyState === 1,
+  isRedisConnected,
+});
 
 const CHECK_INTERVAL_MS = parseInt(process.env.KGS_CHECK_INTERVAL_MS || "5000", 10);
 const TARGET_WATERMARK = parseInt(
@@ -25,6 +40,64 @@ const BATCH_SIZE = parseInt(
 
 let isRunning = true;
 let checkTimer = null;
+let metricsServer = null;
+
+const startWorkerMetricsServer = () => {
+  metricsServer = http.createServer(async (req, res) => {
+    const path = req.url?.split("?")[0];
+    if (path === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          success: true,
+          status: "ok",
+          service: WORKER_SERVICE_NAME,
+          uptimeSeconds: Math.floor(process.uptime()),
+        }),
+      );
+      return;
+    }
+
+    if (path === "/ready") {
+      const mongoUp = mongoose.connection.readyState === 1;
+      const redisUp = isRedisConnected();
+      const ready = mongoUp && redisUp;
+      res.writeHead(ready ? 200 : 503, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          success: ready,
+          status: ready ? "ready" : "not_ready",
+          dependencies: {
+            mongodb: mongoUp ? "up" : "down",
+            redis: redisUp ? "up" : "down",
+          },
+        }),
+      );
+      return;
+    }
+
+    if (path === "/metrics") {
+      try {
+        res.writeHead(200, { "Content-Type": metricsRegistry.contentType });
+        res.end(await metricsRegistry.metrics());
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "text/plain" });
+        res.end(err.message);
+      }
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ success: false, message: "Not found" }));
+  });
+
+  metricsServer.listen(WORKER_METRICS_PORT, () => {
+    logger.info(
+      { event: "kgs_worker_metrics_listening", port: WORKER_METRICS_PORT },
+      `KGS Worker metrics server listening on port ${WORKER_METRICS_PORT}`,
+    );
+  });
+};
 
 const runKgsCycle = async () => {
   if (!isRunning) return;
@@ -84,6 +157,7 @@ const startWorker = async () => {
   try {
     await connectDB();
     await connectRedis();
+    startWorkerMetricsServer();
 
     // Run first cycle immediately
     await runKgsCycle();
@@ -97,6 +171,7 @@ const shutdown = () => {
   logger.info({ event: "kgs_worker_shutdown" }, "Shutting down KGS Worker gracefully");
   isRunning = false;
   if (checkTimer) clearTimeout(checkTimer);
+  if (metricsServer) metricsServer.close();
   process.exit(0);
 };
 

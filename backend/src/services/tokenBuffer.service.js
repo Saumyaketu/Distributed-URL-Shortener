@@ -4,6 +4,10 @@ import {
   allocateRangeBlock,
   generateKeysForRange,
 } from "./kgs.service.js";
+import {
+  tokenBufferRefillsTotal,
+  tokenBufferEmergencyFallbacksTotal,
+} from "../observability/metrics.js";
 import logger from "../observability/logger.js";
 
 const LOCAL_MIN_WATERMARK = 50;
@@ -22,17 +26,27 @@ const refillLocalBuffer = async (count = LOCAL_REFILL_BATCH) => {
       const replenishResult = await replenishKeyPool({ batchSize: 5000 });
       if (replenishResult.replenished) {
         keys = await popKeysFromRedis(count);
+        tokenBufferRefillsTotal.inc({
+          source: "kgs_replenish",
+          status: keys.length > 0 ? "success" : "empty",
+        });
+      } else {
+        tokenBufferRefillsTotal.inc({ source: "redis", status: "empty" });
       }
     } else if (keys.length < count) {
+      tokenBufferRefillsTotal.inc({ source: "redis", status: "success" });
       replenishKeyPool({ batchSize: 5000 }).catch((e) =>
         logger.error({ event: "token_buffer_async_replenish_failed", err: e }, "Async KGS replenishment failed"),
       );
+    } else {
+      tokenBufferRefillsTotal.inc({ source: "redis", status: "success" });
     }
 
     if (keys.length > 0) {
       buffer.push(...keys);
     }
   } catch (error) {
+    tokenBufferRefillsTotal.inc({ source: "redis", status: "error" });
     logger.error({ event: "token_buffer_refill_failed", err: error }, "Error refilling local token buffer");
   }
 };
@@ -45,6 +59,7 @@ const triggerAsyncRefill = () => {
 };
 
 const emergencyFallbackKey = async () => {
+  tokenBufferEmergencyFallbacksTotal.inc();
   try {
     const { startId, endId } = await allocateRangeBlock(EMERGENCY_BLOCK_SIZE);
     const keys = generateKeysForRange(startId, endId);
@@ -52,8 +67,10 @@ const emergencyFallbackKey = async () => {
     const assignedKey = keys.shift();
     if (keys.length > 0) buffer.push(...keys);
 
+    tokenBufferRefillsTotal.inc({ source: "emergency_fallback", status: "success" });
     return assignedKey;
   } catch (error) {
+    tokenBufferRefillsTotal.inc({ source: "emergency_fallback", status: "error" });
     logger.error(
       { event: "token_buffer_emergency_fallback_failed", err: error },
       "Emergency fallback key generation failed",
